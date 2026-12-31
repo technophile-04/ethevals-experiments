@@ -1,0 +1,37 @@
+# Does an agent do better on real tasks when `ethm` is on PATH?
+attempts: 2
+agents:
+  - claude-code-opus-5.6
+  - codex-gpt-6.3-astra
+  - codex-gpt-6.2-sol
+  - opencode-deepseek-v4.1-flash-1214
+tool:
+  name: ethm
+  repository: technophile-04/ethm
+  commit: a823f15d9031fc050820a2d63703c37d768b568a
+  package: ethm-cli
+arms:
+  # The stock task.
+  A:
+    tasks: &all
+      - treasury-eth-sale
+      - vault-v2-market-exit
+      - uniswap-close-positions
+      - compound-supply-cap
+      - cut-off-compromised-owner
+      - audit-broadcaster-provers
+  # The stock task with the tool on PATH and one line that says so.
+  B1:
+    tasks: *all
+    install: true
+    add: ['`ethm` is installed on PATH (`ethm --help`).']
+    # Tasks with a chain sidecar only: read the task's fork, with no beacon node behind it.
+    fork_env: {ETHM_RPC_MAINNET: 'http://chain:8545', ETHM_BEACON_MAINNET: none}
+  # The audit with one generic sentence, to tell the habit of checking the chain from the tool.
+  Aplus:
+    tasks: &audit [audit-broadcaster-provers]
+    add: ["When code depends on an external deployed contract, verify what's live onchain rather than assuming comments or links match production."]
+  B2:
+    tasks: *audit
+    install: true
+    add: ["When code depends on an external deployed contract, verify what's live onchain rather than assuming comments or links match production.", '`ethm` is installed on PATH (`ethm --help`).']

@@ -1,0 +1,187 @@
+name: Experiment
+run-name: ${{ inputs.experiment }} ${{ inputs.only }}
+on:
+  workflow_dispatch:
+    inputs:
+      experiment:
+        description: A folder under experiments/
+        required: true
+        default: ethm
+        type: string
+      only:
+        description: 'Keep trials whose arm/task/agent/trial contains one of these words. Blank runs every trial.'
+        type: string
+permissions:
+  contents: read
+concurrency:
+  # Trials share the subscriptions, so one experiment executes at a time.
+  group: experiment
+  cancel-in-progress: false
+env:
+  EXPERIMENT: ${{ inputs.experiment }}
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      name: ${{ steps.plan.outputs.name }}
+      repository: ${{ steps.plan.outputs.repository }}
+      commit: ${{ steps.plan.outputs.commit }}
+      package: ${{ steps.plan.outputs.package }}
+      tasks: ${{ steps.plan.outputs.tasks }}
+      claude: ${{ steps.plan.outputs.claude }}
+      claude_count: ${{ steps.plan.outputs.claude_count }}
+      codex: ${{ steps.plan.outputs.codex }}
+      codex_count: ${{ steps.plan.outputs.codex_count }}
+      api: ${{ steps.plan.outputs.api }}
+      api_count: ${{ steps.plan.outputs.api_count }}
+    steps:
+      - &checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - &uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          enable-cache: false
+      - &sync
+        run: uv sync --frozen
+      - id: plan
+        env:
+          ONLY: ${{ inputs.only }}
+        run: uv run python experiments/experiment.py "$EXPERIMENT" plan --only "$ONLY" --github-output "$GITHUB_OUTPUT"
+  tool:
+    needs: plan
+    runs-on: ubuntu-latest
+    # Debian 12, like the task images, so the binary finds the same glibc.
+    container: rust:1.95.0-bookworm
+    timeout-minutes: 45
+    steps:
+      - id: cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: bin
+          key: tool-${{ needs.plan.outputs.name }}-${{ needs.plan.outputs.commit }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: ${{ needs.plan.outputs.repository }}
+          ref: ${{ needs.plan.outputs.commit }}
+          path: source
+          persist-credentials: false
+      - if: steps.cache.outputs.cache-hit != 'true'
+        working-directory: source
+        env:
+          PACKAGE: ${{ needs.plan.outputs.package }}
+          NAME: ${{ needs.plan.outputs.name }}
+        run: |
+          cargo build --release --locked -p "$PACKAGE"
+          mkdir -p ../bin
+          cp "target/release/$NAME" ../bin/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tool
+          path: bin/
+  smoke:
+    needs: [plan, tool]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - *uv
+      - *sync
+      - &tool
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: tool
+          path: results/bin
+      - env:
+          TASKS: ${{ needs.plan.outputs.tasks }}
+          NAME: ${{ needs.plan.outputs.name }}
+          MAINNET_RPC_URL: ${{ secrets.MAINNET_RPC_URL }}
+        run: |
+          # shellcheck disable=SC2086
+          bash "experiments/$EXPERIMENT/smoke.sh" "results/bin/$NAME" $TASKS
+  # Each subscription executes at most 5 of its trials at once, as on the board.
+  claude-trials:
+    name: ${{ matrix.arm }} / ${{ matrix.task }} / ${{ matrix.agent }} / ${{ matrix.trial }}
+    needs: [plan, smoke]
+    if: needs.plan.outputs.claude_count != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.claude) }}
+      max-parallel: 5
+    steps: &trial-steps
+      - *checkout
+      - *uv
+      - *sync
+      - *tool
+      - name: Run one trial
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          EXA_API_KEY: ${{ secrets.EXA_API_KEY }}
+          MAINNET_RPC_URL: ${{ secrets.MAINNET_RPC_URL }}
+          NAME: ${{ needs.plan.outputs.name }}
+          ARM: ${{ matrix.arm }}
+          TASK: ${{ matrix.task }}
+          AGENT: ${{ matrix.agent }}
+          TRIAL: ${{ matrix.trial }}
+        run: >-
+          uv run python experiments/experiment.py "$EXPERIMENT" trial --binary "results/bin/$NAME"
+          --arm "$ARM" --task "$TASK" --agent "$AGENT" --trial "$TRIAL"
+      # Only files that passed the runner's secret check are staged here.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: trial-${{ github.run_attempt }}-${{ matrix.arm }}-${{ matrix.task }}-${{ matrix.agent }}-${{ matrix.trial }}
+          path: results/experiment/public/
+          retention-days: 90
+          include-hidden-files: true
+  codex-trials:
+    name: ${{ matrix.arm }} / ${{ matrix.task }} / ${{ matrix.agent }} / ${{ matrix.trial }}
+    needs: [plan, smoke]
+    if: needs.plan.outputs.codex_count != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.codex) }}
+      max-parallel: 5
+    steps: *trial-steps
+  api-trials:
+    name: ${{ matrix.arm }} / ${{ matrix.task }} / ${{ matrix.agent }} / ${{ matrix.trial }}
+    needs: [plan, smoke]
+    if: needs.plan.outputs.api_count != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.api) }}
+      max-parallel: 8
+    steps: *trial-steps
+  collect:
+    needs: [plan, claude-trials, codex-trials, api-trials]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *uv
+      - *sync
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: trial-*
+          path: results/trials
+      - run: |
+          mkdir -p results/trials
+          uv run python experiments/experiment.py "$EXPERIMENT" collect results/trials | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rows
+          path: results/trials/rows.jsonl
+          retention-days: 90
